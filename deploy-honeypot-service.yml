@@ -1,0 +1,363 @@
+# ============================================================
+# canary-fake-filesystem.yml
+#
+# Builds ProjFS-Service.cs from the repository, installs it
+# as a persistent Windows service, and starts the fake
+# file system on the runner.
+#
+# NO external API calls -- everything comes from the repo.
+#
+# RUNNER NOTE:
+#   For a persistent honeypot, register a self-hosted Windows
+#   runner on the target server and update the runs-on line to:
+#     runs-on: [self-hosted, windows, x64]
+#   The GitHub-hosted "windows-latest" runner is ephemeral and
+#   useful only for testing the workflow itself.
+#
+# REQUIREMENTS ON THE RUNNER:
+#   - .NET Framework 4.8 (present on Windows Server 2019+ by default)
+#   - Administrator privileges (required for ProjFS, service
+#     installation, and Event Log source creation)
+# ============================================================
+
+name: Deploy ProjFS Fake FileSystem Service
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner_type:
+        description: "Runner to deploy on"
+        required: true
+        default: github-hosted
+        type: choice
+        options:
+          - github-hosted
+          - self-hosted
+      action:
+        description: "Action (remove only applies to self-hosted)"
+        required: true
+        default: deploy
+        type: choice
+        options:
+          - deploy
+          - remove
+      root_path:
+        description: "Virtual file system root path"
+        required: false
+        default: 'C:\DevRepo'
+
+jobs:
+  deploy:
+    name: Build, install and start ProjFS service
+    runs-on: windows-latest   # <- swap for your self-hosted runner label in production
+                              #    e.g.  [self-hosted, windows, x64]
+
+    steps:
+      # ----------------------------------------------------------
+      # 1. Check out the repository so ProjFS-Service.cs and the
+      #    config file are available on the runner filesystem.
+      # ----------------------------------------------------------
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ----------------------------------------------------------
+      # 2. Remove any stale root path from a previous run.
+      #    If .env was previously hydrated to disk, Windows serves
+      #    it directly without calling the ProjFS provider, so
+      #    AlertOnFileAccess never fires. Wiping first ensures every
+      #    file in the smoke test is a fresh placeholder.
+      # ----------------------------------------------------------
+      - name: Clean up stale root path
+        shell: powershell
+        run: |
+          $rootPath = "${{ inputs.root_path }}"
+          if (Test-Path $rootPath) {
+            cmd /c rmdir /s /q "$rootPath"
+            Write-Host ("Removed stale root: " + $rootPath)
+          } else {
+            Write-Host "Root path not present -- nothing to clean."
+          }
+
+      # ----------------------------------------------------------
+      # 3. Enable the Windows Projected File System optional
+      #    feature.  ProjFS is the kernel-mode component that
+      #    backs the virtual directory tree.
+      # ----------------------------------------------------------
+      - name: Enable ProjFS Windows feature
+        shell: powershell
+        run: |
+          $featureName = "Client-ProjFS"
+          $feature     = Get-WindowsOptionalFeature -Online -FeatureName $featureName
+          Write-Host ("ProjFS current state: " + $feature.State)
+
+          if ($feature.State -eq "Enabled") {
+            Write-Host "ProjFS already enabled -- skipping."
+          } else {
+            Write-Host "Enabling ProjFS..."
+            $result = Enable-WindowsOptionalFeature `
+                        -Online `
+                        -FeatureName $featureName `
+                        -NoRestart `
+                        -WarningAction SilentlyContinue
+            if ($result.RestartNeeded) {
+              Write-Warning ("ProjFS requires a reboot to become active. " +
+                             "Restart the runner and re-run this workflow.")
+              exit 1
+            }
+            Write-Host "ProjFS enabled successfully."
+          }
+
+          $check = Get-WindowsOptionalFeature -Online -FeatureName $featureName
+          if ($check.State -ne "Enabled") {
+            Write-Error "ProjFS did not reach Enabled state -- cannot continue."
+            exit 1
+          }
+
+      # ----------------------------------------------------------
+      # 3. Compile ProjFS-Service.cs with the .NET Framework 4.8
+      #    C# compiler.
+      # ----------------------------------------------------------
+      - name: Compile ProjFS-Service.cs
+        shell: powershell
+        run: |
+          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          if (-not (Test-Path $csc)) {
+            $csc = "C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe"
+          }
+          if (-not (Test-Path $csc)) {
+            Write-Error "csc.exe not found -- .NET Framework 4.x must be installed."
+            exit 1
+          }
+          Write-Host ("Compiler: " + $csc)
+
+          $deployDir = "C:\ProjFS-Service"
+          $exeOut    = Join-Path $deployDir "ProjFS-Service.exe"
+          $srcFile   = Join-Path $env:GITHUB_WORKSPACE "ProjFS-Service.cs"
+
+          New-Item -ItemType Directory -Path $deployDir -Force | Out-Null
+
+          $refs = @(
+            "System.ServiceProcess.dll",
+            "System.Configuration.Install.dll",
+            "System.Configuration.dll",
+            "System.Core.dll",
+            "System.Xml.dll"
+          )
+          $refArgs = $refs | ForEach-Object { "/r:" + $_ }
+
+          Write-Host "Compiling..."
+          & $csc /target:exe /out:$exeOut $refArgs $srcFile
+
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error ("Compilation failed with exit code: " + $LASTEXITCODE)
+            exit 1
+          }
+          if (-not (Test-Path $exeOut)) {
+            Write-Error "EXE missing after compilation -- check compiler output above."
+            exit 1
+          }
+          Write-Host ("Compiled: " + $exeOut)
+
+      # ----------------------------------------------------------
+      # 4. Deploy the configuration file.
+      # ----------------------------------------------------------
+      - name: Deploy configuration file
+        shell: powershell
+        run: |
+          $deployDir  = "C:\ProjFS-Service"
+          $srcConfig  = Join-Path $env:GITHUB_WORKSPACE "ProjFS-Service.exe.config"
+          $destConfig = Join-Path $deployDir "ProjFS-Service.exe.config"
+
+          if (-not (Test-Path $srcConfig)) {
+            Write-Error ("Config not found at: " + $srcConfig)
+            exit 1
+          }
+
+          Copy-Item -Path $srcConfig -Destination $destConfig -Force
+          Write-Host ("Config deployed to: " + $destConfig)
+
+          # Patch appSettings keys from workflow inputs and secrets.
+          # Set-AppSetting upserts: updates the node if it exists, creates it
+          # if it doesn't -- so the config file needs no placeholder keys.
+          [xml]$cfg = Get-Content $destConfig
+
+          function Set-AppSetting([xml]$xml, [string]$key, [string]$value) {
+            $node = $xml.configuration.appSettings.add | Where-Object { $_.key -eq $key }
+            if ($node) {
+              $node.value = $value
+            } else {
+              $newNode = $xml.CreateElement("add")
+              $newNode.SetAttribute("key",   $key)
+              $newNode.SetAttribute("value", $value)
+              $xml.configuration.appSettings.AppendChild($newNode) | Out-Null
+            }
+          }
+
+          Set-AppSetting $cfg "RootPath"    "${{ inputs.root_path }}"
+          Set-AppSetting $cfg "AlertDomain" "${{ secrets.ALERT_DOMAIN }}"
+          Set-AppSetting $cfg "WebhookUrl"  "${{ secrets.ALERT_WEBHOOK_URL }}"
+          Set-AppSetting $cfg "WebhookAuth" "${{ secrets.ALERT_WEBHOOK_AUTH }}"
+          $cfg.Save($destConfig)
+
+          $rootPath = ($cfg.configuration.appSettings.add | Where-Object { $_.key -eq "RootPath" }).value
+          Write-Host ("Virtual filesystem root : " + $rootPath)
+          Write-Host ("AlertDomain secret set  : " + (-not [string]::IsNullOrEmpty("${{ secrets.ALERT_DOMAIN }}")))
+          Write-Host ("WebhookUrl secret set   : " + (-not [string]::IsNullOrEmpty("${{ secrets.ALERT_WEBHOOK_URL }}")))
+          Write-Host ("WebhookAuth secret set  : " + (-not [string]::IsNullOrEmpty("${{ secrets.ALERT_WEBHOOK_AUTH }}")))
+
+      # ----------------------------------------------------------
+      # 5. Register the Windows Application Event Log source.
+      # ----------------------------------------------------------
+      - name: Register Windows Event Log source
+        shell: powershell
+        run: |
+          $sourceName = "WindowsFakeFileSystem"
+          if ([System.Diagnostics.EventLog]::SourceExists($sourceName)) {
+            Write-Host ("Event Log source already registered: " + $sourceName)
+          } else {
+            New-EventLog -Source $sourceName -LogName "Application"
+            Write-Host ("Event Log source created: " + $sourceName)
+          }
+
+      # ----------------------------------------------------------
+      # 6. Install the service via InstallUtil.exe.
+      # ----------------------------------------------------------
+      - name: Install Windows service
+        shell: powershell
+        run: |
+          $installUtil = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\InstallUtil.exe"
+          if (-not (Test-Path $installUtil)) {
+            $installUtil = "C:\Windows\Microsoft.NET\Framework\v4.0.30319\InstallUtil.exe"
+          }
+          Write-Host ("InstallUtil: " + $installUtil)
+
+          $exePath     = "C:\ProjFS-Service\ProjFS-Service.exe"
+          $serviceName = "WindowsFakeFileSystem"
+
+          $existing = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+          if ($existing) {
+            Write-Host "Existing installation found -- removing before reinstalling..."
+            if ($existing.Status -eq "Running") {
+              Stop-Service -Name $serviceName -Force
+              Start-Sleep -Seconds 2
+            }
+            & $installUtil /u $exePath 2>&1 | Out-Null
+          }
+
+          Write-Host "Installing service..."
+          & $installUtil $exePath
+
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error ("InstallUtil failed with exit code: " + $LASTEXITCODE)
+            exit 1
+          }
+
+          $svc = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+          if (-not $svc) {
+            Write-Error "Service entry not found in SCM after installation."
+            exit 1
+          }
+          Write-Host ("Service installed -- SCM status: " + $svc.Status)
+
+
+      # ----------------------------------------------------------
+      # 7. Start the service and confirm it reaches Running state.
+      # ----------------------------------------------------------
+      - name: Start WindowsFakeFileSystem service
+        shell: powershell
+        run: |
+          $serviceName = "WindowsFakeFileSystem"
+
+          Start-Service -Name $serviceName
+          Start-Sleep -Seconds 6
+
+          $svc = Get-Service -Name $serviceName
+          Write-Host ("Service status: " + $svc.Status)
+
+          if ($svc.Status -ne "Running") {
+            Write-Error ("Service did not reach Running state. " +
+                         "Check the Application event log on the runner.")
+            exit 1
+          }
+          Write-Host "WindowsFakeFileSystem service is running."
+
+      # ----------------------------------------------------------
+      # 8. Verify: list top-level projected entries and confirm
+      #    the service is still healthy after enumeration.
+      # ----------------------------------------------------------
+      - name: Verify virtual filesystem
+        shell: powershell
+        run: |
+          $cfgPath  = "C:\ProjFS-Service\ProjFS-Service.exe.config"
+          [xml]$cfg = Get-Content $cfgPath
+          $rootPath = $cfg.configuration.appSettings.add |
+                        Where-Object { $_.key -eq "RootPath" } |
+                        Select-Object -ExpandProperty value
+
+          Write-Host ("Checking virtual root: " + $rootPath)
+
+          if (-not (Test-Path $rootPath)) {
+            Write-Warning ("Root path not yet visible -- ProjFS may still be initialising: " + $rootPath)
+          } else {
+            $entries = Get-ChildItem -Path $rootPath -ErrorAction SilentlyContinue
+            $count   = if ($entries) { $entries.Count } else { 0 }
+            Write-Host ("Top-level projected entries: " + $count)
+            $entries | ForEach-Object { Write-Host ("  " + $_.Name) }
+          }
+
+          $svc = Get-Service -Name "WindowsFakeFileSystem"
+          Write-Host ("Service status after directory listing: " + $svc.Status)
+
+      # ----------------------------------------------------------
+      # 9. Smoke test: open a decoy file to trigger the alert.
+      #    DNS and webhook fire in the background; we just confirm
+      #    the service survives the file access.
+      # ----------------------------------------------------------
+      - name: Smoke test -- open decoy file
+        if: inputs.action == 'deploy'
+        shell: powershell
+        run: |
+          $cfgPath  = "C:\ProjFS-Service\ProjFS-Service.exe.config"
+          [xml]$cfg = Get-Content $cfgPath
+          $rootPath = $cfg.configuration.appSettings.add |
+                        Where-Object { $_.key -eq "RootPath" } |
+                        Select-Object -ExpandProperty value
+
+          # Pick the first file visible in the virtual root rather than guessing
+          # a filename. If .env is not in the CSV the hardcoded path would silently
+          # fail with -ErrorAction SilentlyContinue, leaving no EventLog entry.
+          $files = Get-ChildItem -Path $rootPath -File -Recurse -ErrorAction SilentlyContinue |
+                     Select-Object -First 5
+          if (-not $files) {
+            Write-Error ("No projected files found under " + $rootPath + " -- check fileList in config.")
+            exit 1
+          }
+
+          Write-Host ("Projected files available:")
+          $files | ForEach-Object { Write-Host ("  " + $_.FullName) }
+
+          $testFile = $files[0].FullName
+          Write-Host ("Opening: " + $testFile)
+          Get-Content -Path $testFile -ErrorAction Stop | Out-Null
+
+          # Wait long enough for the webhook Task.Run to complete -- the HTTP call
+          # to the GitHub API can take several seconds on a cold connection.
+          # 30s covers TLS negotiation + GitHub API latency on first call.
+          Start-Sleep -Seconds 30
+
+          $svc = Get-Service -Name "WindowsFakeFileSystem"
+          Write-Host ("Service status after file access: " + $svc.Status)
+
+          if ($svc.Status -ne "Running") {
+            Write-Error "Service stopped after file access -- check the Application event log."
+            exit 1
+          }
+
+          # Dump EventLog -- Startup info + a Warning entry per file access confirms
+          # AlertOnFileAccess fired and that AlertDomain / WebhookUrl were read.
+          Write-Host "--- EventLog entries from WindowsFakeFileSystem ---"
+          Get-EventLog -LogName Application -Source "WindowsFakeFileSystem" `
+            -Newest 10 -ErrorAction SilentlyContinue |
+            ForEach-Object { Write-Host ("  [" + $_.EntryType + "] " + $_.Message) }
+
+          Write-Host "Smoke test passed. Check canarytokens dashboard and GitHub Issues for the alert."
